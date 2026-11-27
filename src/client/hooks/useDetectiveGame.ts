@@ -54,7 +54,10 @@ export const useDetectiveGame = () => {
       setError(null);
       const res = await fetch('/api/init');
       if (!res.ok) {
-        throw new Error(`Init request failed: HTTP ${res.status}`);
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(
+          (errData as { message?: string }).message || `Init request failed: HTTP ${res.status}`
+        );
       }
       const data: CaseInitResponse = await res.json();
       setUsername(data.username);
@@ -84,7 +87,12 @@ export const useDetectiveGame = () => {
     let active = true;
     fetch('/api/init')
       .then(async (res) => {
-        if (!res.ok) throw new Error(`Init request failed: HTTP ${res.status}`);
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(
+            (errData as { message?: string }).message || `Init request failed: HTTP ${res.status}`
+          );
+        }
         return (await res.json()) as CaseInitResponse;
       })
       .then((data) => {

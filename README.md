@@ -39,7 +39,7 @@ Target session duration: **3–5 minutes**.
 | **Frontend** | React 19, TypeScript, Vite, Tailwind CSS 4, Lucide Icons |
 | **Backend** | Node.js v24+, Hono, Devvit Web Server SDK |
 | **Persistence** | Devvit Redis (isolated per subreddit installation) |
-| **Automation** | Devvit Scheduler (Daily 05:05 AM PKT / 00:05 UTC cron) |
+| **Automation** | Devvit Scheduler (production daily at 05:05 AM PKT; development tests every 10 minutes) |
 | **AI Evaluation**| Server-side LLM (Gemini / OpenAI) with strict schema validation & anti-injection fencing |
 | **Testing** | Node.js test runner (`node --test`), TypeScript type checking (`tsc --build`), ESLint |
 
@@ -150,13 +150,31 @@ Configured in `devvit.json`:
     "daily-publish": {
       "cron": "5 0 * * *",
       "endpoint": "/internal/scheduler/daily-publish"
+    },
+    "development-test-publish": {
+      "cron": "*/10 * * * *",
+      "endpoint": "/internal/scheduler/development-test-publish"
     }
   }
 }
 ```
-- **Timezone Conversion:** 05:05 AM Pakistan Standard Time (PKT = UTC+5) corresponds to **00:05 UTC** (`5 0 * * *`).
+- **Production schedule:** Daily at 00:05 UTC (05:05 AM Pakistan Standard Time); the production task is unchanged.
+- **Development-only schedule:** Every 10 minutes. The endpoint refuses to publish unless the installed subreddit name ends in `_dev`; development posts use separate Redis run and post-to-case mappings.
+- **Development test rotation:** Approved, scheduled, and published cases are eligible; `published` means previously used officially, not unvalidated. Draft and archived cases remain ineligible. Eligible cases are used cyclically, and retries within the same 10-minute slot reuse the internal run identifier without submitting a second post.
 - **Idempotency:** Checks `daily_post:{date}` in Redis to guarantee duplicate posts are never created upon scheduler retries.
 - **Post Persistence:** Each created Reddit post ID is permanently mapped to its specific case ID (`post_case:{postId}`), ensuring existing posts always load their original mystery even after new cases are published.
+
+To test the development schedule, install/playtest the app in `r/the_concealed_123_dev` and wait for the next 10-minute boundary. Each scheduled run publishes the normal mystery title; its unique development slot identifier stays internal for idempotency and logs. The 10-minute endpoint is guarded and will publish nothing in production subreddits.
+
+### Moderator-only development reset
+
+The Admin view provides a manual, two-step reset for `r/the_concealed_123_dev` only. It never runs during installation or on a schedule.
+
+1. As a subreddit moderator, open the app's Admin view in `r/the_concealed_123_dev` and choose **Preview development reset**.
+2. Review the exact app-authored THE UNSEEN post IDs/titles and existing Redis keys shown. Official daily posts and mappings are listed as protected; unrelated posts and player, leaderboard, streak, case, and app-setting data are not reset.
+3. If the inventory is complete and no development publish is in progress, type `RESET the_concealed_123_dev` and choose **Confirm and reset development subreddit**. The server rechecks the moderator, exact subreddit, lock, and preview inventory before deleting anything. If the inventory changed, refresh the preview.
+
+The reset clears enumerated development test run/idempotency and rotation state, development test post mappings, and mappings for identified non-daily app preview posts. Clearing the rotation cursor and usage markers makes the next eligible run start at Case 001. The 10-minute scheduler configuration remains enabled and unchanged. An active development publishing lock blocks the reset; wait for that run to finish and preview again.
 
 ---
 
@@ -226,7 +244,7 @@ devvit secret:set AI_MODEL gemini-1.5-flash
 - [x] **Cases 002 & 003:** Two additional playable mysteries (*The Midnight Gallery*, *The Crimson Alibi*).
 - [x] **Server-Enforced Rules:** Strict 3-inspection limit and single-submission lock in Redis.
 - [x] **AI Semantic Evaluation:** 3-dimension rubric evaluation with paraphrase matching and prompt-injection defense.
-- [x] **Daily Publishing:** 05:05 AM PKT / 00:05 UTC cron job with idempotency lock.
+- [x] **Daily Publishing:** 09:05 AM PKT / 00:05 UTC cron job with idempotency lock.
 - [x] **Leaderboards & Streaks:** Daily and all-time detective leaderboards with community statistics.
 - [x] **Solution Reveal System:** 24h reveal schedule protecting community discussion.
 - [x] **Moderator Dashboard:** Subreddit moderator case preview, library overview, and manual trigger controls.

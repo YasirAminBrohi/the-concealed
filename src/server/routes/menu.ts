@@ -1,13 +1,21 @@
 import { Hono } from 'hono';
 import type { UiResponse } from '@devvit/web/shared';
 import { context } from '@devvit/web/server';
-import { createPost, publishDailyPost } from '../core/post';
+import { publishDailyPost, publishDevelopmentPreviewPost } from '../core/post';
+import { isDevelopmentSubreddit } from '../core/publishingPolicy';
 
 export const menu = new Hono();
 
 menu.post('/post-create', async (c) => {
   try {
-    const result = await createPost();
+    if (!isDevelopmentSubreddit(context.subredditName)) {
+      return c.json<UiResponse>(
+        { showToast: 'Development preview publishing is unavailable outside a development subreddit.' },
+        403
+      );
+    }
+
+    const result = await publishDevelopmentPreviewPost('case-001');
 
     if (result.success && result.postId) {
       return c.json<UiResponse>(
@@ -21,7 +29,7 @@ menu.post('/post-create', async (c) => {
 
     return c.json<UiResponse>(
       {
-        showToast: result.message || 'Failed to create case post',
+        showToast: result.message || 'Failed to create development preview post',
       },
       400
     );
@@ -29,7 +37,7 @@ menu.post('/post-create', async (c) => {
     console.error(`Error creating post: ${error}`);
     return c.json<UiResponse>(
       {
-        showToast: 'Failed to create post',
+        showToast: 'Failed to create development preview post',
       },
       400
     );
@@ -54,7 +62,7 @@ menu.post('/publish-daily', async (c) => {
       {
         showToast: result.message,
       },
-      200
+      400
     );
   } catch (error) {
     console.error(`Error in publish-daily menu: ${error}`);

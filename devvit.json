@@ -1,6 +1,6 @@
 {
   "$schema": "https://developers.reddit.com/schema/config-file.v1.json",
-  "name": "the-concealed",
+  "name": "the-concealed-123",
   "post": {
     "dir": "dist/client",
     "entrypoints": {
@@ -34,6 +34,10 @@
       "daily-publish": {
         "cron": "5 0 * * *",
         "endpoint": "/internal/scheduler/daily-publish"
+      },
+      "development-test-publish": {
+        "cron": "*/10 * * * *",
+        "endpoint": "/internal/scheduler/development-test-publish"
       }
     }
   },
@@ -69,8 +73,8 @@
         "endpoint": "/internal/menu/publish-daily"
       },
       {
-        "label": "Create THE UNSEEN Case Post",
-        "description": "Create an interactive investigation post",
+        "label": "Create Development Preview Post (THE UNSEEN)",
+        "description": "Development subreddit only; does not publish a daily mystery",
         "location": "subreddit",
         "forUserType": "moderator",
         "endpoint": "/internal/menu/post-create"
@@ -85,6 +89,6 @@
     "build": "vite build"
   },
   "dev": {
-    "subreddit": "the_concealed_dev"
+      "subreddit": "the_concealed_123_dev"
   }
 }

@@ -521,27 +521,53 @@ export const getPublicCaseData = (caseData: CaseData, isRevealedOverride?: boole
   };
 };
 
-export const getTodayPakistanDate = (): string => {
-  // Pakistan Standard Time is UTC+5
-  const now = new Date();
-  const utc = now.getTime() + now.getTimezoneOffset() * 60000;
-  const pktDate = new Date(utc + 5 * 3600000);
-  const year = pktDate.getFullYear();
-  const month = String(pktDate.getMonth() + 1).padStart(2, '0');
-  const day = String(pktDate.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+export const getTodayPakistanDate = (date: Date = new Date()): string => {
+  // Pakistan Standard Time is UTC+5 (Asia/Karachi)
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Karachi',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  const parts = formatter.formatToParts(date);
+  const values = Object.fromEntries(
+    parts
+      .filter((part) => part.type !== 'literal')
+      .map((part) => [part.type, part.value])
+  );
+  return `${values.year}-${values.month}-${values.day}`;
 };
 
 export const DEFAULT_CASE: CaseData = CASE_LIBRARY['case-001']!;
 
-export const getCaseForDate = (dateStr: string): CaseData => {
-  // Check if any case is specifically scheduled for dateStr
-  for (const caseId of Object.keys(CASE_LIBRARY)) {
+export const ORDERED_CASE_IDS: string[] = Object.keys(CASE_LIBRARY).sort((a, b) => {
+  const caseA = CASE_LIBRARY[a];
+  const caseB = CASE_LIBRARY[b];
+  const dateCmp = (caseA?.scheduledDate ?? '').localeCompare(caseB?.scheduledDate ?? '');
+  if (dateCmp !== 0) return dateCmp;
+  return a.localeCompare(b);
+});
+
+export const getCaseById = (caseId: string): CaseData | undefined => CASE_LIBRARY[caseId];
+
+export const getScheduledCaseIdForDate = (dateStr: string): string | undefined => {
+  for (const caseId of ORDERED_CASE_IDS) {
     const c = CASE_LIBRARY[caseId];
-    if (c && c.scheduledDate === dateStr && (c.status === 'published' || c.status === 'scheduled')) {
-      return c;
+    if (
+      c &&
+      c.scheduledDate === dateStr &&
+      (c.status === 'published' || c.status === 'scheduled')
+    ) {
+      return caseId;
     }
   }
-  // Default to case-001 as primary mystery
-  return DEFAULT_CASE;
+  return undefined;
+};
+
+export const getCaseForDate = (dateStr: string): CaseData | undefined => {
+  const scheduledId = getScheduledCaseIdForDate(dateStr);
+  if (scheduledId) {
+    return CASE_LIBRARY[scheduledId];
+  }
+  return undefined;
 };

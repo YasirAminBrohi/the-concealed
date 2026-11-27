@@ -4,6 +4,7 @@
     "composite": true,
     "allowUnreachableCode": false,
     "allowUnusedLabels": false,
+    "rewriteRelativeImportExtensions": true,
     "exactOptionalPropertyTypes": true,
     "forceConsistentCasingInFileNames": true,
     "noImplicitOverride": true,

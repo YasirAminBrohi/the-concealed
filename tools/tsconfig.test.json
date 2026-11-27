@@ -5,7 +5,12 @@
     "rootDir": "../src",
     "noEmit": true
   },
-  "include": ["../src/server/__tests__/**/*", "../src/server/**/*"],
+  "include": [
+    "../src/server/__tests__/**/*",
+    "../src/server/**/*",
+    "../src/client/**/*.test.ts",
+    "../src/client/splashState.ts"
+  ],
   "references": [
     {
       "path": "./tsconfig.shared.json"

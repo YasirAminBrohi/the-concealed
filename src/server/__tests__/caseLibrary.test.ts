@@ -68,9 +68,28 @@ void describe('Case Library & Mystery Fairness', () => {
     assert.match(dateStr, /^\d{4}-\d{2}-\d{2}$/);
   });
 
-  void test('getCaseForDate falls back to Case 001 if date unassigned', () => {
+  void test('getCaseForDate returns undefined for dates with no assigned case', () => {
     const c = getCaseForDate('2099-12-31');
-    assert.ok(c);
-    assert.equal(c.id, 'case-001');
+    assert.equal(c, undefined);
+  });
+
+  void test('getCaseForDate resolves scheduled dates deterministically', () => {
+    const c1a = getCaseForDate('2026-11-17');
+    const c1b = getCaseForDate('2026-11-17');
+    const c2 = getCaseForDate('2026-11-18');
+    const c3 = getCaseForDate('2026-11-19');
+
+    assert.equal(c1a?.id, 'case-001');
+    assert.equal(c1b?.id, 'case-001');
+    assert.equal(c2?.id, 'case-002');
+    assert.equal(c3?.id, 'case-003');
+  });
+
+  void test('getScheduledCaseIdForDate returns stable mapping', async () => {
+    const { getScheduledCaseIdForDate } = await import('../services/caseLibrary.ts');
+    assert.equal(getScheduledCaseIdForDate('2026-11-17'), 'case-001');
+    assert.equal(getScheduledCaseIdForDate('2026-11-18'), 'case-002');
+    assert.equal(getScheduledCaseIdForDate('2026-11-19'), 'case-003');
+    assert.equal(getScheduledCaseIdForDate('2099-01-01'), undefined);
   });
 });

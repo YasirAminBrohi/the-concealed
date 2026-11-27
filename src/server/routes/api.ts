@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { context, reddit } from '@devvit/web/server';
+import { context, reddit, redis } from '@devvit/web/server';
 import type {
   CaseInitResponse,
   InvestigateRequest,
@@ -10,9 +10,9 @@ import type {
 } from '../../shared/types';
 import {
   CASE_LIBRARY,
-  DEFAULT_CASE,
   getPublicCaseData,
   getTodayPakistanDate,
+  getCaseById,
 } from '../services/caseLibrary';
 import {
   getCaseIdForPost,
@@ -23,7 +23,14 @@ import {
   getLeaderboardData,
 } from '../services/redisStore';
 import { evaluateDeduction } from '../services/evaluator';
-import { publishDailyPost } from '../core/post';
+import { publishDailyPost, publishDevelopmentPreviewPost } from '../core/post';
+import { isDevelopmentSubreddit } from '../core/publishingPolicy';
+import {
+  DEVELOPMENT_RESET_SUBREDDIT,
+  executeDevelopmentReset,
+  getDevelopmentResetPreview,
+  type DevelopmentResetDeps,
+} from '../core/developmentReset';
 
 type ErrorResponse = {
   status: 'error';
@@ -31,6 +38,45 @@ type ErrorResponse = {
 };
 
 export const api = new Hono();
+
+const currentUserIsModerator = async (): Promise<boolean> => {
+  if (!context.subredditName) return false;
+  try {
+    const username = await reddit.getCurrentUsername();
+    if (!username) return false;
+    const moderators = await reddit.getModerators({ subredditName: context.subredditName });
+    return Array.isArray(moderators) && moderators.some(
+      (moderator) => moderator.username?.toLowerCase() === username.toLowerCase()
+    );
+  } catch {
+    return false;
+  }
+};
+
+const isStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === 'string');
+
+const isDevelopmentResetRequest = (
+  value: unknown
+): value is {
+  expectedPostIds: string[];
+  expectedRedisKeys: string[];
+  confirmation: string;
+} =>
+  typeof value === 'object' &&
+  value !== null &&
+  'expectedPostIds' in value &&
+  isStringArray(value.expectedPostIds) &&
+  'expectedRedisKeys' in value &&
+  isStringArray(value.expectedRedisKeys) &&
+  'confirmation' in value &&
+  typeof value.confirmation === 'string';
+
+const getDevelopmentResetDeps = (): DevelopmentResetDeps => ({
+  redditClient: reddit,
+  redisClient: redis,
+  now: () => new Date(),
+});
 
 // Initialize the game session for the current post and user
 api.get('/init', async (c) => {
@@ -65,8 +111,29 @@ api.get('/init', async (c) => {
   }
 
   // Retrieve the specific case tied to this Reddit post
-  const caseId = await getCaseIdForPost(postId, 'case-001');
-  const fullCase = CASE_LIBRARY[caseId] ?? DEFAULT_CASE;
+  const caseId = await getCaseIdForPost(postId);
+  if (!caseId) {
+    return c.json<ErrorResponse>(
+      {
+        status: 'error',
+        message:
+          'This post is not mapped to a mystery case. The post may be misconfigured or the case mapping is missing.',
+      },
+      404
+    );
+  }
+
+  const fullCase = getCaseById(caseId);
+  if (!fullCase) {
+    return c.json<ErrorResponse>(
+      {
+        status: 'error',
+        message: `Case data for this post (${caseId}) is unavailable. Historical case content may be missing from this deployment.`,
+      },
+      404
+    );
+  }
+
   const publicCase = getPublicCaseData(fullCase);
 
   const [progress, playerStats] = await Promise.all([
@@ -185,7 +252,13 @@ api.post('/deduce', async (c) => {
       return c.json(alreadyResponse);
     }
 
-    const caseData = CASE_LIBRARY[caseId] ?? DEFAULT_CASE;
+    const caseData = CASE_LIBRARY[caseId];
+    if (!caseData) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: `Unknown case ID: ${caseId}` },
+        400
+      );
+    }
     const discoveredClueTexts = currentProgress.discoveredEvidence.map(
       (e) => e.evidenceText
     );
@@ -247,6 +320,9 @@ api.get('/leaderboard', async (c) => {
 
 // Admin cases library query (Moderator only)
 api.get('/admin/cases', async (c) => {
+  if (!(await currentUserIsModerator())) {
+    return c.json<ErrorResponse>({ status: 'error', message: 'Moderator access is required.' }, 403);
+  }
   const cases = Object.values(CASE_LIBRARY).map((c) => ({
     id: c.id,
     caseNumber: c.caseNumber,
@@ -260,14 +336,117 @@ api.get('/admin/cases', async (c) => {
   return c.json({ cases });
 });
 
-// Admin manual publish trigger
+// Canonical moderator daily-publish action. It intentionally ignores any requested case ID.
 api.post('/admin/publish', async (c) => {
+  if (!(await currentUserIsModerator())) {
+    return c.json<ErrorResponse>({ status: 'error', message: 'Moderator access is required.' }, 403);
+  }
   try {
-    const body = await c.req.json().catch(() => ({}));
-    const targetCaseId = body?.caseId;
-    const result = await publishDailyPost(targetCaseId);
+    const result = await publishDailyPost();
     return c.json(result);
   } catch (err) {
     return c.json({ success: false, message: String(err) }, 500);
+  }
+});
+
+// Explicit-case previews are for development subreddits only and never claim a daily date.
+api.post('/admin/development/publish-preview', async (c) => {
+  if (!(await currentUserIsModerator())) {
+    return c.json<ErrorResponse>({ status: 'error', message: 'Moderator access is required.' }, 403);
+  }
+  if (!isDevelopmentSubreddit(context.subredditName)) {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Development previews are unavailable in this community.' },
+      403
+    );
+  }
+
+  try {
+    const body = await c.req.json<{ caseId?: string }>();
+    if (!body.caseId) {
+      return c.json<ErrorResponse>({ status: 'error', message: 'A case ID is required.' }, 400);
+    }
+    return c.json(await publishDevelopmentPreviewPost(body.caseId));
+  } catch (err) {
+    return c.json({ success: false, message: String(err) }, 500);
+  }
+});
+
+api.post('/admin/development/reset/preview', async (c) => {
+  if (!(await currentUserIsModerator())) {
+    return c.json<ErrorResponse>({ status: 'error', message: 'Moderator access is required.' }, 403);
+  }
+  if (context.subredditName?.toLowerCase() !== DEVELOPMENT_RESET_SUBREDDIT) {
+    return c.json<ErrorResponse>(
+      {
+        status: 'error',
+        message: `Development reset is restricted to r/${DEVELOPMENT_RESET_SUBREDDIT}.`,
+      },
+      403
+    );
+  }
+
+  try {
+    const preview = await getDevelopmentResetPreview(
+      getDevelopmentResetDeps(),
+      context.subredditName,
+      context.appSlug
+    );
+    return c.json({ success: true, preview });
+  } catch (error) {
+    console.error('[THE UNSEEN DEV RESET] Could not build reset preview:', error);
+    return c.json<ErrorResponse>(
+      {
+        status: 'error',
+        message: error instanceof Error ? error.message : 'Could not build development reset preview.',
+      },
+      500
+    );
+  }
+});
+
+api.post('/admin/development/reset/execute', async (c) => {
+  if (!(await currentUserIsModerator())) {
+    return c.json<ErrorResponse>({ status: 'error', message: 'Moderator access is required.' }, 403);
+  }
+  if (context.subredditName?.toLowerCase() !== DEVELOPMENT_RESET_SUBREDDIT) {
+    return c.json<ErrorResponse>(
+      {
+        status: 'error',
+        message: `Development reset is restricted to r/${DEVELOPMENT_RESET_SUBREDDIT}.`,
+      },
+      403
+    );
+  }
+
+  try {
+    const body: unknown = await c.req.json();
+    if (!isDevelopmentResetRequest(body)) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: 'A complete preview and reset confirmation are required.' },
+        400
+      );
+    }
+
+    const result = await executeDevelopmentReset(
+      getDevelopmentResetDeps(),
+      context.subredditName,
+      context.appSlug,
+      body.expectedPostIds,
+      body.expectedRedisKeys,
+      body.confirmation
+    );
+    const status =
+      result.success ? 200 : result.deletedPostIds.length > 0 || result.deletedRedisKeys.length > 0 ? 500 : 409;
+    return c.json(result, status);
+  } catch (error) {
+    console.error('[THE UNSEEN DEV RESET] Reset request failed:', error);
+    return c.json<ErrorResponse>(
+      {
+        status: 'error',
+        message: error instanceof Error ? error.message : 'Development reset request failed.',
+      },
+      500
+    );
   }
 });
