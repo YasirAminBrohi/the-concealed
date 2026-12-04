@@ -9,7 +9,8 @@ import {
 
 void describe('Case Library & Mystery Fairness', () => {
   void test('all required cases exist and are fully populated', () => {
-    const requiredCases = ['case-001', 'case-002', 'case-003'];
+    const requiredCases = Object.keys(CASE_LIBRARY);
+    assert.equal(requiredCases.length, 10, 'Expected exactly 10 cases in library');
     for (const id of requiredCases) {
       const c = CASE_LIBRARY[id];
       assert.ok(c, `Case ${id} must exist in library`);
