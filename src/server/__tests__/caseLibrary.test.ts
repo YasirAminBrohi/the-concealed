@@ -2,15 +2,22 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CASE_LIBRARY,
+  REQUIRED_PRODUCTION_CASE_IDS,
   getPublicCaseData,
   getTodayPakistanDate,
   getCaseForDate,
+  validateProductionCaseLibrary,
 } from '../services/caseLibrary.ts';
 
 void describe('Case Library & Mystery Fairness', () => {
   void test('all required cases exist and are fully populated', () => {
-    const requiredCases = ['case-001', 'case-002', 'case-003'];
-    for (const id of requiredCases) {
+    assert.deepEqual(
+      Object.keys(CASE_LIBRARY).sort(),
+      [...REQUIRED_PRODUCTION_CASE_IDS].sort(),
+      'Production requires the exact case-001 through case-010 IDs'
+    );
+    assert.equal(validateProductionCaseLibrary().valid, true);
+    for (const id of REQUIRED_PRODUCTION_CASE_IDS) {
       const c = CASE_LIBRARY[id];
       assert.ok(c, `Case ${id} must exist in library`);
       assert.ok(c.title && c.title.length > 0, `Case ${id} must have a title`);
@@ -43,6 +50,23 @@ void describe('Case Library & Mystery Fairness', () => {
     }
   });
 
+  void test('rejects a missing required case even when an unrelated case keeps the count at ten', () => {
+    const removedCase = CASE_LIBRARY['case-004']!;
+    const unrelatedCase = CASE_LIBRARY['case-010']!;
+    delete CASE_LIBRARY['case-004'];
+    CASE_LIBRARY['case-011'] = unrelatedCase;
+
+    try {
+      const validation = validateProductionCaseLibrary();
+      assert.equal(validation.valid, false);
+      assert.deepEqual(validation.missingCaseIds, ['case-004']);
+      assert.deepEqual(validation.unexpectedCaseIds, ['case-011']);
+    } finally {
+      delete CASE_LIBRARY['case-011'];
+      CASE_LIBRARY['case-004'] = removedCase;
+    }
+  });
+
   void test('getPublicCaseData masks confidential solution before reveal time', () => {
     const case1 = CASE_LIBRARY['case-001']!;
     const publicUnrevealed = getPublicCaseData(case1, false);
@@ -63,14 +87,31 @@ void describe('Case Library & Mystery Fairness', () => {
     assert.equal(publicRevealed.officialExplanation, case1.officialExplanation);
   });
 
+  void test('all case solutions reveal at midnight Pakistan time', () => {
+    const formatter = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Karachi',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    });
+
+    for (const caseData of Object.values(CASE_LIBRARY)) {
+      assert.equal(
+        formatter.format(new Date(caseData.revealDate)),
+        '00:00',
+        `${caseData.caseNumber} reveal time`
+      );
+    }
+  });
+
   void test('getTodayPakistanDate returns valid YYYY-MM-DD format', () => {
     const dateStr = getTodayPakistanDate();
     assert.match(dateStr, /^\d{4}-\d{2}-\d{2}$/);
   });
 
-  void test('getCaseForDate returns undefined for dates with no assigned case', () => {
-    const c = getCaseForDate('2099-12-31');
-    assert.equal(c, undefined);
+  void test('getCaseForDate rejects invalid and pre-launch dates', () => {
+    assert.equal(getCaseForDate('2026-11-16'), undefined);
+    assert.equal(getCaseForDate('not-a-date'), undefined);
   });
 
   void test('getCaseForDate resolves scheduled dates deterministically', () => {
@@ -78,11 +119,15 @@ void describe('Case Library & Mystery Fairness', () => {
     const c1b = getCaseForDate('2026-11-17');
     const c2 = getCaseForDate('2026-11-18');
     const c3 = getCaseForDate('2026-11-19');
+    const c4 = getCaseForDate('2026-11-20');
+    const c10 = getCaseForDate('2026-11-26');
 
     assert.equal(c1a?.id, 'case-001');
     assert.equal(c1b?.id, 'case-001');
     assert.equal(c2?.id, 'case-002');
     assert.equal(c3?.id, 'case-003');
+    assert.equal(c4?.id, 'case-004');
+    assert.equal(c10?.id, 'case-010');
   });
 
   void test('getScheduledCaseIdForDate returns stable mapping', async () => {
@@ -90,6 +135,17 @@ void describe('Case Library & Mystery Fairness', () => {
     assert.equal(getScheduledCaseIdForDate('2026-11-17'), 'case-001');
     assert.equal(getScheduledCaseIdForDate('2026-11-18'), 'case-002');
     assert.equal(getScheduledCaseIdForDate('2026-11-19'), 'case-003');
-    assert.equal(getScheduledCaseIdForDate('2099-01-01'), undefined);
+    assert.equal(getScheduledCaseIdForDate('2026-11-20'), 'case-004');
+    assert.equal(getScheduledCaseIdForDate('2026-11-21'), 'case-005');
+    assert.equal(getScheduledCaseIdForDate('2026-11-22'), 'case-006');
+    assert.equal(getScheduledCaseIdForDate('2026-11-23'), 'case-007');
+    assert.equal(getScheduledCaseIdForDate('2026-11-24'), 'case-008');
+    assert.equal(getScheduledCaseIdForDate('2026-11-25'), 'case-009');
+    assert.equal(getScheduledCaseIdForDate('2026-11-26'), 'case-010');
+    // After the initial dated sequence, publishing must continue by cycling
+    // through the full validated library rather than stopping at Case #010.
+    assert.equal(getScheduledCaseIdForDate('2026-11-27'), 'case-001');
+    assert.equal(getScheduledCaseIdForDate('2026-12-04'), 'case-008');
+    assert.equal(getScheduledCaseIdForDate('2099-01-01'), 'case-004');
   });
 });

@@ -4,8 +4,6 @@ import type {
   CaseInitResponse,
   InvestigateRequest,
   InvestigateResponse,
-  DeduceRequest,
-  DeduceResponse,
   LeaderboardResponse,
 } from '../../shared/types';
 import {
@@ -23,14 +21,33 @@ import {
   getLeaderboardData,
 } from '../services/redisStore';
 import { evaluateDeduction } from '../services/evaluator';
+import { createDeduceHandler } from './deduce.ts';
 import { publishDailyPost, publishDevelopmentPreviewPost } from '../core/post';
-import { isDevelopmentSubreddit } from '../core/publishingPolicy';
+import {
+  isDevelopmentSubreddit,
+  isProductionSubreddit,
+  PRODUCTION_PUBLISHING_SUBREDDIT,
+} from '../core/publishingPolicy';
 import {
   DEVELOPMENT_RESET_SUBREDDIT,
   executeDevelopmentReset,
   getDevelopmentResetPreview,
   type DevelopmentResetDeps,
 } from '../core/developmentReset';
+import {
+  applyProductionCursorMigration,
+  getProductionHistoryReport,
+  type ProductionHistoryRedisClient,
+  type ProductionHistoryRedditClient,
+} from '../core/productionReconciliation.ts';
+import {
+  attachExistingProductionPost,
+  inspectPendingProductionRun,
+  releasePendingProductionReservation,
+  type ProductionRecoveryDeps,
+  type ProductionRecoveryRedditClient,
+} from '../core/productionRecovery.ts';
+import { isCurrentUserModerator } from '../services/moderatorAuth.ts';
 
 type ErrorResponse = {
   status: 'error';
@@ -40,17 +57,7 @@ type ErrorResponse = {
 export const api = new Hono();
 
 const currentUserIsModerator = async (): Promise<boolean> => {
-  if (!context.subredditName) return false;
-  try {
-    const username = await reddit.getCurrentUsername();
-    if (!username) return false;
-    const moderators = await reddit.getModerators({ subredditName: context.subredditName });
-    return Array.isArray(moderators) && moderators.some(
-      (moderator) => moderator.username?.toLowerCase() === username.toLowerCase()
-    );
-  } catch {
-    return false;
-  }
+  return isCurrentUserModerator(context.subredditName, reddit);
 };
 
 const isStringArray = (value: unknown): value is string[] =>
@@ -75,6 +82,22 @@ const isDevelopmentResetRequest = (
 const getDevelopmentResetDeps = (): DevelopmentResetDeps => ({
   redditClient: reddit,
   redisClient: redis,
+  now: () => new Date(),
+});
+
+const getProductionReconciliationDeps = () => ({
+  redditClient: reddit as unknown as ProductionHistoryRedditClient,
+  redisClient: redis as unknown as ProductionHistoryRedisClient,
+  appSlug: context.appSlug,
+  now: () => new Date(),
+});
+
+const getProductionRecoveryDeps = async (): Promise<ProductionRecoveryDeps> => ({
+  redditClient: reddit as unknown as ProductionRecoveryRedditClient,
+  redisClient: redis,
+  appSlug: context.appSlug,
+  actor: (await reddit.getCurrentUsername()) ?? '',
+  authorized: true,
   now: () => new Date(),
 });
 
@@ -214,89 +237,19 @@ api.post('/investigate', async (c) => {
   }
 });
 
-// Final deduction submission (One per case per user)
-api.post('/deduce', async (c) => {
-  let userId = 'anon_investigator';
-  let username = 'Detective';
-  try {
-    const currentUsername = await reddit.getCurrentUsername();
-    if (currentUsername) {
-      username = currentUsername;
-      userId = `u_${currentUsername.toLowerCase()}`;
-    }
-  } catch {
-    // fallback
-  }
-
-  try {
-    const body: DeduceRequest = await c.req.json();
-    const { caseId, deduction } = body;
-
-    if (!caseId || !deduction || deduction.trim().length === 0) {
-      return c.json<ErrorResponse>(
-        { status: 'error', message: 'Valid caseId and deduction text are required' },
-        400
-      );
-    }
-
-    // Check if user already submitted a final deduction
-    const currentProgress = await getPlayerProgress(userId, caseId);
-    if (currentProgress.isSubmitted && currentProgress.evaluation) {
-      const stats = await getPlayerStats(userId);
-      const alreadyResponse: DeduceResponse = {
-        success: true,
-        evaluation: currentProgress.evaluation,
-        playerStats: stats,
-        alreadySubmitted: true,
-      };
-      return c.json(alreadyResponse);
-    }
-
-    const caseData = CASE_LIBRARY[caseId];
-    if (!caseData) {
-      return c.json<ErrorResponse>(
-        { status: 'error', message: `Unknown case ID: ${caseId}` },
-        400
-      );
-    }
-    const discoveredClueTexts = currentProgress.discoveredEvidence.map(
-      (e) => e.evidenceText
-    );
-
-    // AI answer evaluation against the case rubric
-    const evaluation = await evaluateDeduction(
-      deduction,
-      caseData.rubric,
-      discoveredClueTexts
-    );
-
-    const dateStr = getTodayPakistanDate();
-
-    // Persist final score, update streak and leaderboards
-    const recordResult = await recordFinalDeduction(
-      userId,
-      username,
-      caseId,
-      deduction,
-      evaluation,
-      dateStr
-    );
-
-    const response: DeduceResponse = {
-      success: true,
-      evaluation,
-      playerStats: recordResult.stats,
-    };
-
-    return c.json(response);
-  } catch (err) {
-    console.error('Error processing deduction:', err);
-    return c.json<ErrorResponse>(
-      { status: 'error', message: 'Failed to evaluate deduction' },
-      500
-    );
-  }
-});
+// Final deduction submission (one per case per user)
+api.post(
+  '/deduce',
+  createDeduceHandler({
+    getCurrentUsername: async () =>
+      (await reddit.getCurrentUsername()) || undefined,
+    getPlayerProgress,
+    getPlayerStats,
+    getTodayPakistanDate,
+    evaluateDeduction,
+    recordFinalDeduction,
+  })
+);
 
 // Leaderboard and community statistics
 api.get('/leaderboard', async (c) => {
@@ -341,11 +294,248 @@ api.post('/admin/publish', async (c) => {
   if (!(await currentUserIsModerator())) {
     return c.json<ErrorResponse>({ status: 'error', message: 'Moderator access is required.' }, 403);
   }
+  if (!isProductionSubreddit(context.subredditName)) {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Daily production publishing is unavailable in development subreddits.' },
+      403
+    );
+  }
   try {
     const result = await publishDailyPost();
     return c.json(result);
   } catch (err) {
     return c.json({ success: false, message: String(err) }, 500);
+  }
+});
+
+api.post('/admin/production/history/report', async (c) => {
+  if (!(await currentUserIsModerator())) {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Moderator access is required.' },
+      403
+    );
+  }
+  if (context.subredditName?.toLowerCase() !== PRODUCTION_PUBLISHING_SUBREDDIT) {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Production history is available only in the production subreddit.' },
+      403
+    );
+  }
+
+  try {
+    const body: unknown = await c.req.json();
+    if (
+      typeof body !== 'object' ||
+      body === null ||
+      !('startDate' in body) ||
+      typeof body.startDate !== 'string' ||
+      !('endDate' in body) ||
+      typeof body.endDate !== 'string'
+    ) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: 'An explicit historical start and end date are required.' },
+        400
+      );
+    }
+    const report = await getProductionHistoryReport(
+      getProductionReconciliationDeps(),
+      body.startDate,
+      body.endDate
+    );
+    return c.json({ success: true, readOnly: true, report });
+  } catch (error) {
+    console.error('[THE UNSEEN HISTORY RECONCILIATION] Report failed:', error);
+    return c.json<ErrorResponse>(
+      {
+        status: 'error',
+        message:
+          error instanceof Error ? error.message : 'Production history report failed.',
+      },
+      500
+    );
+  }
+});
+
+api.post('/admin/production/history/apply', async (c) => {
+  if (!(await currentUserIsModerator())) {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Moderator access is required.' },
+      403
+    );
+  }
+  if (context.subredditName?.toLowerCase() !== PRODUCTION_PUBLISHING_SUBREDDIT) {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Production history migration is available only in the production subreddit.' },
+      403
+    );
+  }
+
+  try {
+    const body: unknown = await c.req.json();
+    if (
+      typeof body !== 'object' ||
+      body === null ||
+      !('startDate' in body) ||
+      typeof body.startDate !== 'string' ||
+      !('endDate' in body) ||
+      typeof body.endDate !== 'string' ||
+      !('confirmation' in body) ||
+      typeof body.confirmation !== 'string' ||
+      !('verifiedCompleteHistory' in body) ||
+      typeof body.verifiedCompleteHistory !== 'boolean' ||
+      !('verifiedNoUnindexedMappings' in body) ||
+      typeof body.verifiedNoUnindexedMappings !== 'boolean'
+    ) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: 'Complete migration confirmation and history attestations are required.' },
+        400
+      );
+    }
+    const result = await applyProductionCursorMigration(
+      getProductionReconciliationDeps(),
+      body.startDate,
+      body.endDate,
+      {
+        confirmation: body.confirmation,
+        verifiedCompleteHistory: body.verifiedCompleteHistory,
+        verifiedNoUnindexedMappings: body.verifiedNoUnindexedMappings,
+      }
+    );
+    return c.json(result, result.success ? 200 : 409);
+  } catch (error) {
+    console.error('[THE UNSEEN HISTORY RECONCILIATION] Migration failed:', error);
+    return c.json<ErrorResponse>(
+      {
+        status: 'error',
+        message:
+          error instanceof Error ? error.message : 'Production cursor migration failed.',
+      },
+      500
+    );
+  }
+});
+
+api.get('/admin/production/pending', async (c) => {
+  if (!(await currentUserIsModerator())) {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Moderator access is required.' },
+      403
+    );
+  }
+  if (context.subredditName?.toLowerCase() !== PRODUCTION_PUBLISHING_SUBREDDIT) {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Production recovery is available only in the production subreddit.' },
+      403
+    );
+  }
+  try {
+    return c.json(await inspectPendingProductionRun(redis));
+  } catch (error) {
+    console.error('[THE UNSEEN PRODUCTION RECOVERY] Pending inspection failed:', error);
+    return c.json<ErrorResponse>(
+      {
+        status: 'error',
+        message:
+          error instanceof Error ? error.message : 'Pending production inspection failed.',
+      },
+      500
+    );
+  }
+});
+
+api.post('/admin/production/pending/attach', async (c) => {
+  if (!(await currentUserIsModerator())) {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Moderator access is required.' },
+      403
+    );
+  }
+  if (context.subredditName?.toLowerCase() !== PRODUCTION_PUBLISHING_SUBREDDIT) {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Production recovery is available only in the production subreddit.' },
+      403
+    );
+  }
+  try {
+    const body: unknown = await c.req.json();
+    if (
+      typeof body !== 'object' ||
+      body === null ||
+      !('postId' in body) ||
+      typeof body.postId !== 'string' ||
+      !('actionId' in body) ||
+      typeof body.actionId !== 'string'
+    ) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: 'A Reddit post ID and recovery action ID are required.' },
+        400
+      );
+    }
+    const result = await attachExistingProductionPost(
+      await getProductionRecoveryDeps(),
+      { postId: body.postId, actionId: body.actionId }
+    );
+    return c.json(result, result.success ? 200 : 409);
+  } catch (error) {
+    console.error('[THE UNSEEN PRODUCTION RECOVERY] Post attachment failed:', error);
+    return c.json<ErrorResponse>(
+      {
+        status: 'error',
+        message: error instanceof Error ? error.message : 'Existing post attachment failed.',
+      },
+      500
+    );
+  }
+});
+
+api.post('/admin/production/pending/release', async (c) => {
+  if (!(await currentUserIsModerator())) {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Moderator access is required.' },
+      403
+    );
+  }
+  if (context.subredditName?.toLowerCase() !== PRODUCTION_PUBLISHING_SUBREDDIT) {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Production recovery is available only in the production subreddit.' },
+      403
+    );
+  }
+  try {
+    const body: unknown = await c.req.json();
+    if (
+      typeof body !== 'object' ||
+      body === null ||
+      !('actionId' in body) ||
+      typeof body.actionId !== 'string' ||
+      !('confirmedNotCreated' in body) ||
+      typeof body.confirmedNotCreated !== 'boolean' ||
+      !('reason' in body) ||
+      typeof body.reason !== 'string'
+    ) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: 'A release action ID, confirmation, and verification reason are required.' },
+        400
+      );
+    }
+    const result = await releasePendingProductionReservation(
+      await getProductionRecoveryDeps(),
+      {
+        actionId: body.actionId,
+        confirmedNotCreated: body.confirmedNotCreated,
+        reason: body.reason,
+      }
+    );
+    return c.json(result, result.success ? 200 : 409);
+  } catch (error) {
+    console.error('[THE UNSEEN PRODUCTION RECOVERY] Reservation release failed:', error);
+    return c.json<ErrorResponse>(
+      {
+        status: 'error',
+        message: error instanceof Error ? error.message : 'Pending reservation release failed.',
+      },
+      500
+    );
   }
 });
 

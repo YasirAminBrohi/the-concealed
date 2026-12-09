@@ -1,6 +1,7 @@
 import { CASE_LIBRARY, ORDERED_CASE_IDS } from '../services/caseLibrary.ts';
 import {
   RedisKeys,
+  releaseOwnedRedisLock,
   setDevelopmentTestCaseIdForPost,
   type RedisLike,
 } from '../services/redisStore.ts';
@@ -26,6 +27,7 @@ export type DevelopmentTestPublishResult = {
     | 'already-published'
     | 'in-progress'
     | 'no-eligible-case'
+    | 'insufficient-cases'
     | 'not-development-subreddit'
     | 'error';
   message: string;
@@ -33,11 +35,19 @@ export type DevelopmentTestPublishResult = {
 
 const DEV_TEST_LOCK_TTL_MS = 5 * 60 * 1000;
 export const DEVELOPMENT_TEST_RUN_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
-export const DEVELOPMENT_TEST_SLOT_MS = 10 * 60 * 1000;
+export const DEVELOPMENT_TEST_SLOT_MS = 24 * 60 * 60 * 1000;
+export const MINIMUM_DEVELOPMENT_TEST_CASES = 10;
+const DEVELOPMENT_TEST_SLOT_ANCHOR_MS = Date.UTC(1970, 0, 1, 7);
+
+export const getDevelopmentTestSlotStartMs = (timestampMs: number): number =>
+  DEVELOPMENT_TEST_SLOT_ANCHOR_MS +
+  Math.floor(
+    (timestampMs - DEVELOPMENT_TEST_SLOT_ANCHOR_MS) / DEVELOPMENT_TEST_SLOT_MS
+  ) *
+    DEVELOPMENT_TEST_SLOT_MS;
 
 export const getDevelopmentTestIdentifier = (subredditName: string, now: Date): string => {
-  const slotStart =
-    Math.floor(now.getTime() / DEVELOPMENT_TEST_SLOT_MS) * DEVELOPMENT_TEST_SLOT_MS;
+  const slotStart = getDevelopmentTestSlotStartMs(now.getTime());
   const slot = new Date(slotStart).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
   return `${subredditName.toLowerCase()}-${slot}`;
 };
@@ -52,6 +62,15 @@ const parsePriorRun = (
       identifier,
       code: 'no-eligible-case',
       message: 'No validated development test cases are eligible for publication.',
+    };
+  }
+  if (priorRun.startsWith('insufficient-cases:')) {
+    const eligibleCount = priorRun.slice('insufficient-cases:'.length);
+    return {
+      success: false,
+      identifier,
+      code: 'insufficient-cases',
+      message: `Development test rotation requires at least ${MINIMUM_DEVELOPMENT_TEST_CASES} eligible cases; found ${eligibleCount}.`,
     };
   }
 
@@ -152,57 +171,7 @@ export const publishDevelopmentTestPostWithDeps = async (
       );
     });
 
-    let cycle = Number((await deps.redisClient.get(
-      RedisKeys.developmentTestCycle(normalizedSubreddit)
-    )) ?? '0');
-    let lastCaseId = await deps.redisClient.get(
-      RedisKeys.developmentTestLastCase(normalizedSubreddit)
-    );
-    if (!lastCaseId || !eligibleCases.includes(lastCaseId)) {
-      lastCaseId = undefined;
-      for (const candidate of eligibleCases) {
-        const used = await deps.redisClient.get(
-          RedisKeys.developmentTestCaseUsed(normalizedSubreddit, cycle, candidate)
-        );
-        if (used) lastCaseId = candidate;
-      }
-    }
-
-    let caseId: string | undefined;
-
-    for (let attempt = 0; attempt < 2 && !caseId; attempt += 1) {
-      const lastCaseIndex = lastCaseId ? eligibleCases.indexOf(lastCaseId) : -1;
-      for (let offset = 1; offset <= eligibleCases.length; offset += 1) {
-        const candidate =
-          eligibleCases[(lastCaseIndex + offset) % eligibleCases.length];
-        if (!candidate) continue;
-        const reservationKey = RedisKeys.developmentTestCaseUsed(
-          normalizedSubreddit,
-          cycle,
-          candidate
-        );
-        const reservation = await deps.redisClient.set(reservationKey, identifier, {
-          nx: true,
-        });
-        if (reservation) {
-          caseId = candidate;
-          lastCaseId = candidate;
-          break;
-        }
-      }
-
-      if (!caseId && eligibleCases.length > 0) {
-        cycle = await deps.redisClient.incrBy(
-          RedisKeys.developmentTestCycle(normalizedSubreddit),
-          1
-        );
-        lastCaseId = await deps.redisClient.get(
-          RedisKeys.developmentTestLastCase(normalizedSubreddit)
-        );
-      }
-    }
-
-    if (!caseId) {
+    if (eligibleCases.length === 0) {
       await deps.redisClient.set(runKey, 'no-eligible-case', {
         expiration: new Date(deps.now().getTime() + DEVELOPMENT_TEST_RUN_RETENTION_MS),
       });
@@ -214,6 +183,41 @@ export const publishDevelopmentTestPostWithDeps = async (
       };
     }
 
+    if (eligibleCases.length < MINIMUM_DEVELOPMENT_TEST_CASES) {
+      const message = `Development test rotation requires at least ${MINIMUM_DEVELOPMENT_TEST_CASES} eligible cases; found ${eligibleCases.length}.`;
+      await deps.redisClient.set(
+        runKey,
+        `insufficient-cases:${eligibleCases.length}`,
+        { expiration: new Date(deps.now().getTime() + DEVELOPMENT_TEST_RUN_RETENTION_MS) }
+      );
+      return {
+        success: false,
+        identifier,
+        code: 'insufficient-cases',
+        message,
+      };
+    }
+
+    const storedCycle = Number((await deps.redisClient.get(
+      RedisKeys.developmentTestCycle(normalizedSubreddit)
+    )) ?? '0');
+    let cycle = Number.isSafeInteger(storedCycle) && storedCycle >= 0 ? storedCycle : 0;
+    const lastCaseId = await deps.redisClient.get(
+      RedisKeys.developmentTestLastCase(normalizedSubreddit)
+    );
+    const lastCaseIndex = lastCaseId ? eligibleCases.indexOf(lastCaseId) : -1;
+    if (lastCaseIndex === eligibleCases.length - 1) {
+      cycle = await deps.redisClient.incrBy(
+        RedisKeys.developmentTestCycle(normalizedSubreddit),
+        1
+      );
+    }
+    const caseId = eligibleCases[(lastCaseIndex + 1) % eligibleCases.length]!;
+
+    await deps.redisClient.set(
+      RedisKeys.developmentTestCaseUsed(normalizedSubreddit, cycle, caseId),
+      identifier
+    );
     await deps.redisClient.set(
       RedisKeys.developmentTestLastCase(normalizedSubreddit),
       caseId
@@ -271,7 +275,7 @@ export const publishDevelopmentTestPostWithDeps = async (
       message: error instanceof Error ? error.message : 'Unknown development test publishing error.',
     };
   } finally {
-    await deps.redisClient.del(lockKey);
+    await releaseOwnedRedisLock(lockKey, identifier, deps.redisClient);
   }
 };
 

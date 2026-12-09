@@ -1,13 +1,20 @@
 import { Hono } from 'hono';
 import type { UiResponse } from '@devvit/web/shared';
-import { context } from '@devvit/web/server';
+import { context, reddit } from '@devvit/web/server';
 import { publishDailyPost, publishDevelopmentPreviewPost } from '../core/post';
-import { isDevelopmentSubreddit } from '../core/publishingPolicy';
+import { isDevelopmentSubreddit, isProductionSubreddit } from '../core/publishingPolicy';
+import { isCurrentUserModerator } from '../services/moderatorAuth.ts';
 
 export const menu = new Hono();
 
 menu.post('/post-create', async (c) => {
   try {
+    if (!(await isCurrentUserModerator(context.subredditName, reddit))) {
+      return c.json<UiResponse>(
+        { showToast: 'Moderator access is required.' },
+        403
+      );
+    }
     if (!isDevelopmentSubreddit(context.subredditName)) {
       return c.json<UiResponse>(
         { showToast: 'Development preview publishing is unavailable outside a development subreddit.' },
@@ -45,6 +52,19 @@ menu.post('/post-create', async (c) => {
 });
 
 menu.post('/publish-daily', async (c) => {
+  if (!(await isCurrentUserModerator(context.subredditName, reddit))) {
+    return c.json<UiResponse>(
+      { showToast: 'Moderator access is required.' },
+      403
+    );
+  }
+  if (!isProductionSubreddit(context.subredditName)) {
+    return c.json<UiResponse>(
+      { showToast: 'Daily production publishing is unavailable in development subreddits.' },
+      403
+    );
+  }
+
   try {
     const result = await publishDailyPost();
 

@@ -1,10 +1,16 @@
+import { randomUUID } from 'node:crypto';
 import { isT3, type T3 } from '@devvit/shared-types/tid.js';
 import { CASE_LIBRARY, ORDERED_CASE_IDS } from '../services/caseLibrary.ts';
-import { RedisKeys, type RedisLike } from '../services/redisStore.ts';
+import {
+  RedisKeys,
+  releaseOwnedRedisLock,
+  type RedisLike,
+} from '../services/redisStore.ts';
 import {
   DEVELOPMENT_TEST_RUN_RETENTION_MS,
   DEVELOPMENT_TEST_SLOT_MS,
   getDevelopmentTestIdentifier,
+  getDevelopmentTestSlotStartMs,
 } from './developmentTestPublishing.ts';
 
 export const DEVELOPMENT_RESET_SUBREDDIT = 'the_concealed_123_dev';
@@ -100,7 +106,7 @@ const parseRunPostId = (value: string): T3 | undefined => {
 
 const getDevelopmentResetPatterns = (): string[] => [
   'development_test_post_case:{postId} (for listed app posts and retained run-record post IDs)',
-  `development_test_run:${DEVELOPMENT_RESET_SUBREDDIT}-{10-minute-UTC-slot} (90-day retention window)`,
+  `development_test_run:${DEVELOPMENT_RESET_SUBREDDIT}-{daily-noon-PKT-slot} (90-day retention window)`,
   `development_test_lock:${DEVELOPMENT_RESET_SUBREDDIT} (temporary reset lock; an existing lock blocks reset)`,
   `development_test_cycle:${DEVELOPMENT_RESET_SUBREDDIT}`,
   `development_test_last_case:${DEVELOPMENT_RESET_SUBREDDIT}`,
@@ -180,11 +186,10 @@ const getRunKeyInventory = async (
   deps: DevelopmentResetDeps
 ): Promise<{ keys: string[]; postIds: T3[] }> => {
   const now = deps.now().getTime();
-  const latestSlot = Math.floor(now / DEVELOPMENT_TEST_SLOT_MS) * DEVELOPMENT_TEST_SLOT_MS;
-  const firstSlot =
-    Math.floor(
-      (now - DEVELOPMENT_TEST_RUN_RETENTION_MS) / DEVELOPMENT_TEST_SLOT_MS
-    ) * DEVELOPMENT_TEST_SLOT_MS;
+  const latestSlot = getDevelopmentTestSlotStartMs(now);
+  const firstSlot = getDevelopmentTestSlotStartMs(
+    now - DEVELOPMENT_TEST_RUN_RETENTION_MS
+  );
   const candidates: string[] = [];
   for (let slot = firstSlot; slot <= latestSlot; slot += DEVELOPMENT_TEST_SLOT_MS) {
     const identifier = getDevelopmentTestIdentifier(
@@ -344,7 +349,7 @@ export const executeDevelopmentReset = async (
   }
 
   const lockKey = RedisKeys.developmentTestLock(DEVELOPMENT_RESET_SUBREDDIT);
-  const lockToken = `reset-${deps.now().getTime()}`;
+  const lockToken = `reset-${randomUUID()}`;
   const lockAcquired = await deps.redisClient.set(lockKey, lockToken, {
     nx: true,
     expiration: new Date(deps.now().getTime() + DEV_TEST_RESET_LOCK_TTL_MS),
@@ -420,8 +425,6 @@ export const executeDevelopmentReset = async (
       deletedRedisKeys,
     };
   } finally {
-    if (await deps.redisClient.get(lockKey) === lockToken) {
-      await deps.redisClient.del(lockKey);
-    }
+    await releaseOwnedRedisLock(lockKey, lockToken, deps.redisClient);
   }
 };

@@ -32,7 +32,28 @@ type DevelopmentResetPreview = {
   warning?: string;
 };
 
+type ProductionHistoryReport = {
+  readyForMigration: boolean;
+  redditListingComplete: boolean;
+  redisMappingInventoryComplete: boolean;
+  manualRedisInventoryRequired: boolean;
+  lastVerifiedProductionCase?: { caseId: string; date: string };
+  issues: Array<{ code: string; date?: string; postId?: string; message: string }>;
+};
+
+type PendingProductionRun = {
+  date: string;
+  caseId: string;
+  status: string;
+  reservationStatus: string;
+  postId?: string;
+  lastError?: string;
+  recoveryStatus: string;
+  recoveryLog: Array<{ action: string; actionId: string; actor: string; at: string }>;
+};
+
 const DEVELOPMENT_RESET_CONFIRMATION = 'RESET the_concealed_123_dev';
+const PRODUCTION_MIGRATION_CONFIRMATION = 'APPLY PRODUCTION SEQUENCE MIGRATION';
 
 export const AdminView: React.FC = () => {
   const [cases, setCases] = useState<AdminCaseSummary[]>([]);
@@ -42,6 +63,18 @@ export const AdminView: React.FC = () => {
   const [resetConfirmation, setResetConfirmation] = useState('');
   const [resetBusy, setResetBusy] = useState(false);
   const [resetMessage, setResetMessage] = useState<string | null>(null);
+  const [historyStartDate, setHistoryStartDate] = useState('');
+  const [historyEndDate, setHistoryEndDate] = useState('');
+  const [historyReport, setHistoryReport] = useState<ProductionHistoryReport | null>(null);
+  const [historyConfirmation, setHistoryConfirmation] = useState('');
+  const [historyCompleteAttested, setHistoryCompleteAttested] = useState(false);
+  const [mappingInventoryAttested, setMappingInventoryAttested] = useState(false);
+  const [pendingRun, setPendingRun] = useState<PendingProductionRun | null>(null);
+  const [recoveryPostId, setRecoveryPostId] = useState('');
+  const [recoveryReason, setRecoveryReason] = useState('');
+  const [notCreatedConfirmed, setNotCreatedConfirmed] = useState(false);
+  const [productionAdminBusy, setProductionAdminBusy] = useState(false);
+  const [productionAdminMessage, setProductionAdminMessage] = useState<string | null>(null);
 
   const fetchCases = useCallback(async () => {
     try {
@@ -153,6 +186,143 @@ export const AdminView: React.FC = () => {
     }
   };
 
+  const handleProductionHistoryReport = async () => {
+    try {
+      setProductionAdminBusy(true);
+      setProductionAdminMessage(null);
+      setHistoryReport(null);
+      const res = await fetch('/api/admin/production/history/report', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ startDate: historyStartDate, endDate: historyEndDate }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.message || 'Could not build production history report.');
+      }
+      setHistoryReport(data.report);
+    } catch (error) {
+      setProductionAdminMessage(
+        error instanceof Error ? error.message : 'Production history report failed.'
+      );
+    } finally {
+      setProductionAdminBusy(false);
+    }
+  };
+
+  const handleProductionHistoryMigration = async () => {
+    if (
+      !historyReport?.readyForMigration ||
+      historyConfirmation !== PRODUCTION_MIGRATION_CONFIRMATION ||
+      !historyCompleteAttested ||
+      !mappingInventoryAttested
+    ) {
+      return;
+    }
+    try {
+      setProductionAdminBusy(true);
+      setProductionAdminMessage(null);
+      const res = await fetch('/api/admin/production/history/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          startDate: historyStartDate,
+          endDate: historyEndDate,
+          confirmation: historyConfirmation,
+          verifiedCompleteHistory: historyCompleteAttested,
+          verifiedNoUnindexedMappings: mappingInventoryAttested,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.message || 'Production cursor migration was not applied.');
+      }
+      setProductionAdminMessage(data.message);
+    } catch (error) {
+      setProductionAdminMessage(
+        error instanceof Error ? error.message : 'Production cursor migration failed.'
+      );
+    } finally {
+      setProductionAdminBusy(false);
+    }
+  };
+
+  const handlePendingRunInspection = async () => {
+    try {
+      setProductionAdminBusy(true);
+      setProductionAdminMessage(null);
+      const res = await fetch('/api/admin/production/pending');
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.message || 'Could not inspect production pending state.');
+      }
+      setPendingRun(data.pending || null);
+      setProductionAdminMessage(data.message);
+    } catch (error) {
+      setProductionAdminMessage(
+        error instanceof Error ? error.message : 'Pending-run inspection failed.'
+      );
+    } finally {
+      setProductionAdminBusy(false);
+    }
+  };
+
+  const handleAttachExistingPost = async () => {
+    try {
+      setProductionAdminBusy(true);
+      setProductionAdminMessage(null);
+      const res = await fetch('/api/admin/production/pending/attach', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          postId: recoveryPostId.trim(),
+          actionId: `attach-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.message || 'Existing post was not attached.');
+      }
+      setPendingRun(data.pending || null);
+      setProductionAdminMessage(data.message);
+    } catch (error) {
+      setProductionAdminMessage(
+        error instanceof Error ? error.message : 'Existing post recovery failed.'
+      );
+    } finally {
+      setProductionAdminBusy(false);
+    }
+  };
+
+  const handleReleasePendingRun = async () => {
+    if (!notCreatedConfirmed || !recoveryReason.trim()) return;
+    try {
+      setProductionAdminBusy(true);
+      setProductionAdminMessage(null);
+      const res = await fetch('/api/admin/production/pending/release', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          actionId: `release-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          confirmedNotCreated: notCreatedConfirmed,
+          reason: recoveryReason.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.message || 'Pending reservation was not released.');
+      }
+      setPendingRun(data.pending || null);
+      setProductionAdminMessage(data.message);
+    } catch (error) {
+      setProductionAdminMessage(
+        error instanceof Error ? error.message : 'Pending reservation release failed.'
+      );
+    } finally {
+      setProductionAdminBusy(false);
+    }
+  };
+
   return (
     <div className="max-w-4xl mx-auto px-4 py-6 sm:py-8 space-y-6 animate-fade-in">
       {/* Header */}
@@ -186,7 +356,7 @@ export const AdminView: React.FC = () => {
           </span>
           <span className="text-xs text-[#78A88F] flex items-center gap-1 font-mono">
             <CheckCircle className="w-3.5 h-3.5" />
-            <span>Devvit Scheduler Active (09:05 AM PKT / 00:05 UTC)</span>
+            <span>Devvit Scheduler Active (12:00 AM PKT / 19:00 UTC)</span>
           </span>
         </div>
 
@@ -358,6 +528,213 @@ export const AdminView: React.FC = () => {
               </button>
             </div>
           </div>
+        )}
+      </section>
+
+      <section className="bg-[#1A1C20] border border-[#D5A45B]/50 p-5 rounded-lg space-y-5">
+        <div>
+          <h2 className="text-sm font-mono uppercase tracking-wider text-[#D5A45B] font-bold">
+            Production History Reconciliation
+          </h2>
+          <p className="mt-2 text-xs text-[#C2C0BA]">
+            The report is read-only. It checks daily_post entries, post_case mappings, Reddit post
+            metadata, and case sequence. Devvit Redis cannot enumerate every key, so migration
+            remains blocked until you independently verify the complete history and unindexed
+            mappings.
+          </p>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="text-xs text-[#C2C0BA]">
+            History start date
+            <input
+              type="date"
+              value={historyStartDate}
+              onChange={(event) => setHistoryStartDate(event.target.value)}
+              className="mt-1 block w-full bg-[#101114] border border-[#444] rounded px-3 py-2 text-[#F2EFE8]"
+            />
+          </label>
+          <label className="text-xs text-[#C2C0BA]">
+            History end date
+            <input
+              type="date"
+              value={historyEndDate}
+              onChange={(event) => setHistoryEndDate(event.target.value)}
+              className="mt-1 block w-full bg-[#101114] border border-[#444] rounded px-3 py-2 text-[#F2EFE8]"
+            />
+          </label>
+        </div>
+        <button
+          onClick={handleProductionHistoryReport}
+          disabled={productionAdminBusy || !historyStartDate || !historyEndDate}
+          className="bg-[#25272B] hover:bg-[#33363D] disabled:opacity-50 text-[#F2EFE8] text-xs font-mono px-3 py-2 rounded border border-[#D5A45B]/60 cursor-pointer"
+        >
+          {productionAdminBusy ? 'Working...' : 'Run read-only production history report'}
+        </button>
+
+        {historyReport && (
+          <div className="space-y-3 text-xs text-[#C2C0BA]">
+            <p>
+              Last verified production case:{' '}
+              <strong className="text-[#F2EFE8]">
+                {historyReport.lastVerifiedProductionCase
+                  ? `${historyReport.lastVerifiedProductionCase.caseId} on ${historyReport.lastVerifiedProductionCase.date}`
+                  : 'none — verify whether production has ever published'}
+              </strong>
+            </p>
+            <p>
+              Reddit listing complete: {String(historyReport.redditListingComplete)}. Redis
+              mapping inventory complete: {String(historyReport.redisMappingInventoryComplete)}.
+            </p>
+            {!historyReport.redisMappingInventoryComplete && (
+              <p className="text-[#E07878]">
+                Manual verification required: Redis has no global key scan. Do not apply migration
+                unless the date range is complete and no unindexed post_case mappings were omitted.
+              </p>
+            )}
+            {historyReport.issues.length > 0 && (
+              <ul className="max-h-40 overflow-auto list-disc pl-5 space-y-1">
+                {historyReport.issues.map((issue, index) => (
+                  <li key={`${issue.code}-${issue.postId || issue.date || index}`}>
+                    {issue.message}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {historyReport.readyForMigration && (
+              <div className="border-t border-[#D5A45B]/40 pt-3 space-y-3">
+                <p className="text-[#E07878]">
+                  Applying changes only the production cursor. It does not publish a post or
+                  overwrite post_case mappings.
+                </p>
+                <label className="flex items-start gap-2">
+                  <input
+                    type="checkbox"
+                    checked={historyCompleteAttested}
+                    onChange={(event) => setHistoryCompleteAttested(event.target.checked)}
+                  />
+                  <span>I independently verified that this date range includes all production history.</span>
+                </label>
+                <label className="flex items-start gap-2">
+                  <input
+                    type="checkbox"
+                    checked={mappingInventoryAttested}
+                    onChange={(event) => setMappingInventoryAttested(event.target.checked)}
+                  />
+                  <span>I independently verified that no unindexed post_case mappings were omitted.</span>
+                </label>
+                <label className="block">
+                  Type <code>{PRODUCTION_MIGRATION_CONFIRMATION}</code> to apply the cursor migration.
+                  <input
+                    value={historyConfirmation}
+                    onChange={(event) => setHistoryConfirmation(event.target.value)}
+                    className="mt-1 block w-full max-w-xl bg-[#101114] border border-[#444] rounded px-3 py-2 text-[#F2EFE8] font-mono"
+                    autoComplete="off"
+                  />
+                </label>
+                <button
+                  onClick={handleProductionHistoryMigration}
+                  disabled={
+                    productionAdminBusy ||
+                    !historyCompleteAttested ||
+                    !mappingInventoryAttested ||
+                    historyConfirmation !== PRODUCTION_MIGRATION_CONFIRMATION
+                  }
+                  className="bg-[#8D3434] hover:bg-[#A94343] disabled:opacity-40 text-white text-xs font-mono px-3 py-2 rounded cursor-pointer"
+                >
+                  Confirm verified cursor migration
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      <section className="bg-[#1A1C20] border border-[#A94E4E]/50 p-5 rounded-lg space-y-4">
+        <div>
+          <h2 className="text-sm font-mono uppercase tracking-wider text-[#E07878] font-bold">
+            Production Pending-Run Recovery
+          </h2>
+          <p className="mt-2 text-xs text-[#C2C0BA]">
+            Recovery never submits a post. Attach only a verified existing app-authored post, or
+            release only after independently confirming no submission was created.
+          </p>
+        </div>
+        <button
+          onClick={handlePendingRunInspection}
+          disabled={productionAdminBusy}
+          className="bg-[#25272B] hover:bg-[#33363D] disabled:opacity-50 text-[#F2EFE8] text-xs font-mono px-3 py-2 rounded border border-[#A94E4E]/60 cursor-pointer"
+        >
+          Inspect pending production run
+        </button>
+        {pendingRun && (
+          <div className="space-y-2 text-xs text-[#C2C0BA]">
+            <p>Pending date: <strong className="text-[#F2EFE8]">{pendingRun.date}</strong></p>
+            <p>Intended case: <strong className="text-[#F2EFE8]">{pendingRun.caseId}</strong></p>
+            <p>Reservation: {pendingRun.reservationStatus} · Recovery: {pendingRun.recoveryStatus}</p>
+            <p>Known post ID: <code>{pendingRun.postId || 'none'}</code></p>
+            <p>Last error: {pendingRun.lastError || 'none recorded'}</p>
+            <p>Recovery actions recorded: {pendingRun.recoveryLog.length}</p>
+
+            {pendingRun.status === 'pending' && (
+              <div className="border-t border-[#A94E4E]/40 pt-3 space-y-3">
+                <label className="block">
+                  Existing Reddit post ID to verify and attach
+                  <input
+                    value={recoveryPostId}
+                    onChange={(event) => setRecoveryPostId(event.target.value)}
+                    className="mt-1 block w-full max-w-md bg-[#101114] border border-[#444] rounded px-3 py-2 text-[#F2EFE8] font-mono"
+                    autoComplete="off"
+                  />
+                </label>
+                <button
+                  onClick={handleAttachExistingPost}
+                  disabled={productionAdminBusy || !recoveryPostId.trim()}
+                  className="bg-[#25272B] hover:bg-[#33363D] disabled:opacity-50 text-[#F2EFE8] text-xs font-mono px-3 py-2 rounded border border-[#78A88F]/60 cursor-pointer"
+                >
+                  Verify and attach existing post
+                </button>
+                {!pendingRun.postId && (
+                  <>
+                    <label className="flex items-start gap-2">
+                      <input
+                        type="checkbox"
+                        checked={notCreatedConfirmed}
+                        onChange={(event) => setNotCreatedConfirmed(event.target.checked)}
+                      />
+                      <span>
+                        I independently confirmed the original Reddit submission was not created.
+                      </span>
+                    </label>
+                    <label className="block">
+                      Verification details
+                      <textarea
+                        value={recoveryReason}
+                        onChange={(event) => setRecoveryReason(event.target.value)}
+                        className="mt-1 block w-full max-w-xl bg-[#101114] border border-[#444] rounded px-3 py-2 text-[#F2EFE8]"
+                        rows={2}
+                      />
+                    </label>
+                    <button
+                      onClick={handleReleasePendingRun}
+                      disabled={
+                        productionAdminBusy ||
+                        !notCreatedConfirmed ||
+                        !recoveryReason.trim()
+                      }
+                      className="bg-[#8D3434] hover:bg-[#A94343] disabled:opacity-40 text-white text-xs font-mono px-3 py-2 rounded cursor-pointer"
+                    >
+                      Release confirmed non-created reservation
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        {productionAdminMessage && (
+          <p role="status" className="text-xs text-[#F2EFE8]">
+            {productionAdminMessage}
+          </p>
         )}
       </section>
 

@@ -32,11 +32,11 @@
   "scheduler": {
     "tasks": {
       "daily-publish": {
-        "cron": "5 0 * * *",
+        "cron": "0 19 * * *",
         "endpoint": "/internal/scheduler/daily-publish"
       },
       "development-test-publish": {
-        "cron": "*/10 * * * *",
+        "cron": "0 7 * * *",
         "endpoint": "/internal/scheduler/development-test-publish"
       }
     }
@@ -58,8 +58,7 @@
       "AI_MODEL": {
         "type": "string",
         "label": "AI Model",
-        "helpText": "Model identifier (e.g. gemini-1.5-flash)",
-        "defaultValue": "gemini-1.5-flash"
+        "helpText": "Optional model override. Leave empty to use the provider-specific default."
       }
     }
   },

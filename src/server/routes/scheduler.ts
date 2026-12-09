@@ -2,14 +2,28 @@ import { Hono } from 'hono';
 import { context } from '@devvit/web/server';
 import { publishDailyPost } from '../core/post';
 import { publishDevelopmentTestPost } from '../core/developmentTestPublishing';
-import { isDevelopmentSubreddit } from '../core/publishingPolicy';
+import { isDevelopmentSubreddit, isProductionSubreddit } from '../core/publishingPolicy';
 import { getTodayPakistanDate } from '../services/caseLibrary';
 
 export const scheduler = new Hono();
 
 scheduler.post('/daily-publish', async (c) => {
+  if (!isProductionSubreddit(context.subredditName)) {
+    console.warn(
+      `[THE UNSEEN SCHEDULER] Skipped production publishing outside a production subreddit: ${context.subredditName ?? 'unknown'}`
+    );
+    return c.json(
+      {
+        success: false,
+        code: 'not-production-subreddit',
+        message: 'Daily production publishing is unavailable in development subreddits.',
+      },
+      403
+    );
+  }
+
   const pktDate = getTodayPakistanDate();
-  console.log(`[THE UNSEEN SCHEDULER] Triggered 05:05 AM PKT daily publish job for date ${pktDate}`);
+  console.log(`[THE UNSEEN SCHEDULER] Triggered 12:00 AM PKT daily publish job for date ${pktDate}`);
 
   try {
     const result = await publishDailyPost();

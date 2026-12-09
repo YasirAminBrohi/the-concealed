@@ -43,6 +43,37 @@ class MemoryRedis implements RedisLike {
     this.values.set(key, String(next));
     return next;
   }
+
+  async watch(key: string) {
+    const observedValue = this.values.get(key);
+    const queuedKeys: string[] = [];
+    let multiStarted = false;
+    return {
+      multi: async () => {
+        multiStarted = true;
+      },
+      del: async (...keys: string[]) => {
+        queuedKeys.push(...keys);
+      },
+      exec: async () => {
+        if (!multiStarted) throw new Error('Transaction requires multi().');
+        if (this.values.get(key) !== observedValue) return null;
+        const deletedCount = queuedKeys.filter((queuedKey) =>
+          this.values.has(queuedKey)
+        ).length;
+        queuedKeys.forEach((queuedKey) => this.values.delete(queuedKey));
+        return [deletedCount];
+      },
+      discard: async () => {
+        queuedKeys.length = 0;
+        multiStarted = false;
+      },
+      unwatch: async () => {
+        queuedKeys.length = 0;
+        multiStarted = false;
+      },
+    };
+  }
 }
 
 const makePost = (
@@ -132,7 +163,7 @@ const makeDeps = () => {
 void describe('development subreddit reset', () => {
   void test('previews only app-authored game posts and exact development keys', async () => {
     const { deps, redisClient } = makeDeps();
-    const devTestId = 'the_concealed_123_dev-20261127T082000Z';
+    const devTestId = 'the_concealed_123_dev-20261127T070000Z';
     const runKey = RedisKeys.developmentTestRun(devTestId);
     const usedKey = RedisKeys.developmentTestCaseUsed(
       DEVELOPMENT_RESET_SUBREDDIT,
@@ -174,7 +205,7 @@ void describe('development subreddit reset', () => {
     assert.ok(!preview.redisKeys.includes(RedisKeys.postToCase('t3_official_001')));
     assert.ok(
       preview.redisKeyPatterns.some((pattern) =>
-        pattern.startsWith('development_test_run:the_concealed_123_dev-{10-minute-UTC-slot}')
+        pattern.startsWith('development_test_run:the_concealed_123_dev-{daily-noon-PKT-slot}')
       )
     );
     assert.ok(preview.protectedRedisKeyPatterns.includes('player:{userId}:{caseId}'));
@@ -271,7 +302,7 @@ void describe('development subreddit reset', () => {
     const usedCaseKeys = ['case-001', 'case-002', 'case-003'].map((caseId) =>
       RedisKeys.developmentTestCaseUsed(DEVELOPMENT_RESET_SUBREDDIT, 1, caseId)
     );
-    const previousIdentifier = 'the_concealed_123_dev-20261127T082000Z';
+    const previousIdentifier = 'the_concealed_123_dev-20261127T070000Z';
     const previousRunKey = RedisKeys.developmentTestRun(previousIdentifier);
     await redisClient.set(
       RedisKeys.developmentTestCycle(DEVELOPMENT_RESET_SUBREDDIT),

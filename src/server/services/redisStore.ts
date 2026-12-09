@@ -1,4 +1,5 @@
-﻿import type {
+import { randomUUID } from 'node:crypto';
+import type {
   PlayerProgress,
   PlayerStats,
   LeaderboardEntry,
@@ -18,6 +19,7 @@ type RedisRuntime = {
   ) => Promise<string>;
   del: (...keys: string[]) => Promise<void>;
   incrBy: (key: string, value: number) => Promise<number>;
+  watch: (key: string) => Promise<RedisTransactionLike>;
 };
 
 let _redis: RedisRuntime | null = null;
@@ -32,6 +34,13 @@ export const RedisKeys = {
   activeCaseDate: (date: string) => `daily:${date}`,
   dailyPost: (date: string) => `daily_post:${date}`,
   postToCase: (postId: string) => `post_case:${postId}`,
+  productionDailyLastCase: () => 'production_daily_last_case',
+  productionDailyLastDate: () => 'production_daily_last_date',
+  productionDailyCursor: () => 'production_daily_cursor',
+  productionDailyCursorVerified: () => 'production_daily_cursor_verified',
+  productionDailyPending: () => 'production_daily_pending',
+  productionDailyRun: (date: string) => `production_daily_run:${date}`,
+  productionSequenceLock: () => 'production_sequence_lock',
   developmentTestPostToCase: (postId: string) => `development_test_post_case:${postId}`,
   developmentTestRun: (identifier: string) => `development_test_run:${identifier}`,
   developmentTestLock: (subredditName: string) =>
@@ -59,6 +68,15 @@ export type RedisLike = {
   ) => Promise<string | undefined>;
   del: (...keys: string[]) => Promise<void>;
   incrBy: (key: string, value: number) => Promise<number>;
+  watch?: (key: string) => Promise<RedisTransactionLike>;
+};
+
+export type RedisTransactionLike = {
+  multi: () => Promise<void>;
+  del: (...keys: string[]) => Promise<unknown>;
+  exec: () => Promise<unknown>;
+  discard: () => Promise<unknown>;
+  unwatch: () => Promise<unknown>;
 };
 
 export const getCaseIdForPost = async (
@@ -158,29 +176,110 @@ export const acquirePublishLock = async (
   dateStr: string,
   redisClient?: RedisLike,
   ttlMs: number = 120_000
-): Promise<boolean> => {
+): Promise<string | undefined> => {
   try {
     const client = redisClient ?? (await getRedis());
-    const result = await client.set(RedisKeys.publishLock(dateStr), String(Date.now()), {
+    const token = randomUUID();
+    const now = Date.now();
+    const result = await client.set(RedisKeys.publishLock(dateStr), token, {
       nx: true,
-      expiration: new Date(Date.now() + ttlMs),
+      expiration: new Date(now + ttlMs),
     });
-    return result === 'OK' || !!result;
+    return result === 'OK' || !!result ? token : undefined;
   } catch (err) {
     console.warn(`Error acquiring publish lock for ${dateStr}:`, err);
-    return false;
+    return undefined;
   }
 };
 
 export const releasePublishLock = async (
   dateStr: string,
+  ownerToken: string,
   redisClient?: RedisLike
 ): Promise<void> => {
+  await releaseOwnedRedisLock(
+    RedisKeys.publishLock(dateStr),
+    ownerToken,
+    redisClient
+  );
+};
+
+export const acquireProductionSequenceLock = async (
+  redisClient?: RedisLike,
+  ttlMs: number = 120_000
+): Promise<string | undefined> => {
   try {
     const client = redisClient ?? (await getRedis());
-    await client.del(RedisKeys.publishLock(dateStr));
+    const token = randomUUID();
+    const now = Date.now();
+    const result = await client.set(
+      RedisKeys.productionSequenceLock(),
+      token,
+      {
+        nx: true,
+        expiration: new Date(now + ttlMs),
+      }
+    );
+    return result === 'OK' || !!result ? token : undefined;
   } catch (err) {
-    console.warn(`Error releasing publish lock for ${dateStr}:`, err);
+    console.warn('Error acquiring production sequence lock:', err);
+    return undefined;
+  }
+};
+
+export const releaseProductionSequenceLock = async (
+  ownerToken: string,
+  redisClient?: RedisLike
+): Promise<void> => {
+  await releaseOwnedRedisLock(
+    RedisKeys.productionSequenceLock(),
+    ownerToken,
+    redisClient
+  );
+};
+
+export const releaseOwnedRedisLock = async (
+  key: string,
+  ownerToken: string,
+  redisClient?: RedisLike
+): Promise<boolean> => {
+  let transaction: RedisTransactionLike | undefined;
+  let transactionStarted = false;
+  try {
+    const client = redisClient ?? (await getRedis());
+    if (!client.watch) {
+      console.error(
+        `Cannot release lock ${key}: Redis WATCH transactions are unavailable.`
+      );
+      return false;
+    }
+
+    transaction = await client.watch(key);
+    if ((await client.get(key)) !== ownerToken) {
+      await transaction.unwatch();
+      return false;
+    }
+
+    await transaction.multi();
+    transactionStarted = true;
+    await transaction.del(key);
+    const result = await transaction.exec();
+    transactionStarted = false;
+    return Array.isArray(result) && result.length === 1 && result[0] === 1;
+  } catch (err) {
+    if (transaction) {
+      try {
+        if (transactionStarted) {
+          await transaction.discard();
+        } else {
+          await transaction.unwatch();
+        }
+      } catch (cleanupError) {
+        console.warn(`Could not clean up lock transaction for ${key}:`, cleanupError);
+      }
+    }
+    console.warn(`Could not safely release owned Redis lock ${key}:`, err);
+    return false;
   }
 };
 
